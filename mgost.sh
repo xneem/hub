@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# GOST V3 管理脚本 V2.4
+# GOST V3 管理脚本 V2.8
 # 目标：
 #   - 普通 TCP / UDP 本地端口转发
 #   - Relay TCP 客户端
@@ -9,14 +9,20 @@
 #   - TLS 服务端证书、CA、SNI
 #   - WS/WSS Host、Path
 #   - 原子生成 + GOST 原生解析 + 失败不覆盖旧配置
+#   - 扫描校验 config.yaml 与 .registry.db 并导入（菜单 12，V2.6 新增；V2.7 修复手写 YAML 解析）
+#   - V2.8：Relay 客户端新增「最终目标」字段（DB 第 14/15 列）；修复菜单 EOF 死循环、
+#           导入/查找时任务名前缀被多剥、create_task 字段校验缺失、delete_task 非原子写等
 #
 # GOST 配置文件：/etc/gost/config.yaml
 # 任务数据库：  /etc/gost/.registry.db
 #
 # registry:
-# name|type|listen_port|target_host|target_port|transport|secure|sni|ws_path|ws_host|cert|key|ca
+# name|type|listen_port|target_host|target_port|transport|secure|sni|ws_path|ws_host|cert|key|ca|final_host|final_port
+#   relay_client：target_host/target_port = 远端 Relay 服务端；final_host/final_port = 最终要访问的目标。
+#   旧版 13 列记录仍可读取（final_* 视为空）。
 #
 set -u
+set -o pipefail
 umask 022
 
 CONFIG_DIR="/etc/gost"
@@ -28,18 +34,44 @@ BINARY_PATH="/usr/local/bin/gost"
 SYSTEMD_FILE="/etc/systemd/system/gost.service"
 GITHUB_API="https://api.github.com/repos/go-gost/gost/releases/latest"
 
-die() { echo "❌ $*"; return 1; }
+die() { echo "❌ $*" >&2; exit 1; }
+
+# 统一确认：y / Y / yes / YES 都算确认，其余（含空、n、EOF）都算拒绝。
+# 提示词不带 (y/n)，由本函数统一补上。
+confirm() {
+    local ans
+    read -r -p "$1 (y/n): " ans || return 1
+    case "${ans,,}" in y|yes) return 0;; *) return 1;; esac
+}
+is_yes() { case "${1,,}" in y|yes) return 0;; *) return 1;; esac; }
+valid_transport() { case "$1" in tls|ws|wss) return 0;; *) return 1;; esac; }
+
+# 并发锁：整个管理会话持锁，第二个实例直接退出，不排队等待。
+# 只在 main() 里用；函数被 source 测试时不加锁。
+LOCK_FILE="$CONFIG_DIR/.lock"
+acquire_lock() {
+    exec 9>"$LOCK_FILE" || return 1
+    if ! flock -n 9; then
+        echo "❌ 另一个管理脚本实例正在运行（锁：$LOCK_FILE），请稍后再试。"
+        exec 9>&- 2>/dev/null || true
+        return 1
+    fi
+}
+release_lock() {
+    flock -u 9 2>/dev/null || true
+    exec 9>&- 2>/dev/null || true
+}
 need_root() { [ "${EUID:-$(id -u)}" -eq 0 ] || { echo "❌ 请使用 root 运行。"; exit 1; }; }
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 
 ensure_tools() {
     local x missing=()
-    for x in curl tar awk sed grep systemctl install mktemp find ss; do
+    for x in curl tar awk sed grep systemctl install mktemp find ss flock sha256sum; do
         command_exists "$x" || missing+=("$x")
     done
     [ "${#missing[@]}" -eq 0 ] || {
         echo "❌ 缺少：${missing[*]}"
-        echo "Debian 可执行：apt update && apt install -y curl tar awk sed grep systemd coreutils findutils iproute2"
+        echo "Debian 可执行：apt update && apt install -y curl tar gawk sed grep systemd coreutils findutils iproute2 util-linux"
         return 1
     }
 }
@@ -101,7 +133,7 @@ choose_listen_port() {
         }
     fi
     while true; do
-        read -r -p "${prompt} [${suggested}]: " entered
+        read -r -p "${prompt} [${suggested}]: " entered || { echo; echo "❌ 输入已结束。"; return 1; }
         entered="${entered:-$suggested}"
         if ! valid_port "$entered"; then
             echo "❌ 端口无效，必须为 1-65535 的整数。"
@@ -120,6 +152,18 @@ choose_listen_port() {
 valid_db_value() {
     [[ "$1" != *'|'* && "$1" != *$'\n'* && "$1" != *$'\r'* ]]
 }
+# 批量校验：任一参数含 | 或换行就返回 1。
+valid_db_values() {
+    local v
+    for v in "$@"; do valid_db_value "$v" || return 1; done
+}
+# 输出一行 15 列的 DB 记录；参数不足 15 个时用空字段补齐，避免手数竖线出错。
+db_row() {
+    local -a row=("$@")
+    local IFS='|'
+    while [ "${#row[@]}" -lt 15 ]; do row+=(""); done
+    printf '%s\n' "${row[*]}"
+}
 
 target_addr() {
     local h="$1" p="$2"
@@ -130,9 +174,12 @@ target_addr() {
 
 # ---------------- GOST 版本 / 安装 ----------------
 
-latest_version() {
+# Release JSON 解析助手：从 stdin 读 GitHub API 的 JSON。
+# 这样 install_gost() 只调一次 API，再把同一份 JSON 分别喂给下面三个助手，
+# 不再像原版那样 latest_version / download_url 各调一次。
+release_tag() {
     local j tag
-    j="$(curl -fsSL --retry 3 --connect-timeout 10 "$GITHUB_API")" || return 1
+    j="$(cat)"
     if command_exists jq; then
         tag="$(printf '%s' "$j" | jq -r '.tag_name // empty')"
     else
@@ -141,6 +188,37 @@ latest_version() {
     fi
     [ -n "$tag" ] && printf '%s' "${tag#v}"
 }
+release_asset_url() {
+    local arch="$1" j u
+    j="$(cat)"
+    if command_exists jq; then
+        u="$(printf '%s' "$j" | jq -r --arg a "$arch" '
+          .assets[] | select(.name | test("linux_" + $a + "\\.tar\\.gz$")) |
+          .browser_download_url' | head -n1)"
+    else
+        u="$(printf '%s' "$j" | grep -oE '"browser_download_url":[[:space:]]*"[^"]+linux_[^"]+\.tar\.gz"' |
+          sed -E 's/.*"browser_download_url":[[:space:]]*"([^"]+)".*/\1/' |
+          grep "linux_${arch}\\.tar\\.gz" | head -n1)"
+    fi
+    [ -n "$u" ] && printf '%s' "$u"
+}
+# go-gost/gost 的 release 里有 checksums.txt（v3.3.3 已确认有）。
+# 没有该资产时返回空，调用方按“无校验文件”处理，不直接失败。
+release_checksum_url() {
+    local j u
+    j="$(cat)"
+    if command_exists jq; then
+        u="$(printf '%s' "$j" | jq -r '.assets[] | select(.name == "checksums.txt") | .browser_download_url' | head -n1)"
+    else
+        u="$(printf '%s' "$j" | grep -oE '"browser_download_url":[[:space:]]*"[^"]*checksums\.txt"' |
+          sed -E 's/.*"browser_download_url":[[:space:]]*"([^"]+)".*/\1/' | head -n1)"
+    fi
+    [ -n "$u" ] && [ "$u" != "null" ] && printf '%s' "$u"
+}
+latest_version() {
+    curl -fsSL --retry 3 --connect-timeout 10 "$GITHUB_API" | release_tag
+}
+
 
 arch_suffix() {
     case "$(uname -m)" in
@@ -149,21 +227,6 @@ arch_suffix() {
         armv7|armv7l) echo armv7;;
         *) return 1;;
     esac
-}
-
-download_url() {
-    local arch="$1" j u
-    j="$(curl -fsSL --retry 3 --connect-timeout 10 "$GITHUB_API")" || return 1
-    if command_exists jq; then
-        u="$(printf '%s' "$j" | jq -r --arg a "$arch" '
-          .assets[] | select(.name | test("linux_" + $a + "\\.tar\\.gz$")) |
-          .browser_download_url' | head -n1)"
-    else
-        u="$(printf '%s' "$j" | grep -oE '"browser_download_url":[[:space:]]*"[^"]+linux_[^"]+\.tar\.gz"' |
-          sed -E 's/.*"browser_download_url":[[:space:]]*"([^"]+)".*/\1/' |
-          grep "linux_${arch}\.tar\.gz" | head -n1)"
-    fi
-    [ -n "$u" ] && printf '%s' "$u"
 }
 
 installed_version() {
@@ -175,33 +238,92 @@ installed_version() {
 install_gost() {
     ensure_tools || return 1
     init_dirs
-    local v a u d archive bin
-    v="$(latest_version)" || { echo "❌ 无法获取 GOST 最新版本。"; return 1; }
+    local v a u cu d archive bin was_active=0 old_bin=""
+    local rel_json
+    # V2.5：只调一次 GitHub API，同一份 JSON 解析版本、下载地址和校验文件地址。
+    rel_json="$(curl -fsSL --retry 3 --connect-timeout 10 "$GITHUB_API")" || { echo "❌ 无法获取 GOST 最新版本。"; return 1; }
+    v="$(printf '%s' "$rel_json" | release_tag)" || { echo "❌ 无法获取 GOST 最新版本。"; return 1; }
+    [ -n "$v" ] || { echo "❌ 无法获取 GOST 最新版本。"; return 1; }
     a="$(arch_suffix)" || { echo "❌ 不支持架构：$(uname -m)"; return 1; }
-    u="$(download_url "$a")" || { echo "❌ 找不到 linux_${a} 发布包。"; return 1; }
+    u="$(printf '%s' "$rel_json" | release_asset_url "$a")" || { echo "❌ 找不到 linux_${a} 发布包。"; return 1; }
+    [ -n "$u" ] || { echo "❌ 找不到 linux_${a} 发布包。"; return 1; }
+    cu="$(printf '%s' "$rel_json" | release_checksum_url || true)"
 
     echo "⬇️ GOST $v / $a"
-    d="$(mktemp -d /tmp/gost-v21.XXXXXX)"
+    d="$(mktemp -d /tmp/gost-install.XXXXXX)"
     archive="$d/gost.tar.gz"
 
     curl -fL --retry 3 --connect-timeout 10 "$u" -o "$archive" || {
         rm -rf "$d"; echo "❌ 下载失败。"; return 1;
     }
+
+    # V2.5：有 checksums.txt 就校验 SHA256，不匹配直接失败，不装。
+    # checksums.txt 里按原始文件名记录（如 gost_3.3.3_linux_amd64.tar.gz），
+    # 所以按下载 URL 的文件名查，不按本地重命名后的 gost.tar.gz 查。
+    if [ -n "$cu" ]; then
+        if command_exists sha256sum; then
+            local checksum_file="$d/checksums.txt" asset_name expected actual
+            asset_name="${u##*/}"
+            if curl -fsSL --retry 3 --connect-timeout 10 "$cu" -o "$checksum_file"; then
+                expected="$(awk -v f="$asset_name" '$2==f || $2=="*"f {print $1; exit}' "$checksum_file")"
+                if [ -n "$expected" ]; then
+                    actual="$(sha256sum "$archive" | awk '{print $1}')"
+                    if [ "$actual" != "$expected" ]; then
+                        rm -rf "$d"
+                        echo "❌ 下载包 SHA256 校验失败（期望 $expected，实际 $actual），已放弃安装，旧版本未动。"
+                        return 1
+                    fi
+                    echo "✅ 下载包 SHA256 校验通过。"
+                else
+                    echo "⚠️ checksums.txt 中没有 $asset_name 的记录，跳过校验。"
+                fi
+            else
+                echo "⚠️ 校验文件下载失败，跳过 SHA256 校验。"
+            fi
+        else
+            echo "⚠️ 未找到 sha256sum，跳过校验。"
+        fi
+    else
+        echo "⚠️ 该版本没有发布 checksums.txt，跳过 SHA256 校验。"
+    fi
+
     mkdir -p "$d/x"
     tar -xzf "$archive" -C "$d/x" || {
         rm -rf "$d"; echo "❌ 解压失败。"; return 1;
     }
     bin="$(find "$d/x" -type f -name gost | head -n1)"
     [ -n "$bin" ] || { rm -rf "$d"; echo "❌ 未找到 gost。"; return 1; }
+    # 先在不停止服务的情况下验一下新二进制能不能跑。
+    "$bin" -V >/dev/null 2>&1 || { rm -rf "$d"; echo "❌ 新二进制无法运行（$bin -V 失败），已放弃安装。"; return 1; }
+
+    systemctl is-active --quiet gost.service 2>/dev/null && was_active=1
+    if [ -x "$BINARY_PATH" ]; then
+        old_bin="$d/gost.old"
+        cp -a "$BINARY_PATH" "$old_bin" || { rm -rf "$d"; echo "❌ 备份旧二进制失败。"; return 1; }
+    fi
 
     systemctl stop gost.service 2>/dev/null || true
-    install -m 0755 "$bin" "$BINARY_PATH"
+    if ! install -m 0755 "$bin" "$BINARY_PATH"; then
+        echo "❌ 安装新二进制失败，正在恢复旧版本..."
+        [ -n "$old_bin" ] && [ -f "$old_bin" ] && install -m 0755 "$old_bin" "$BINARY_PATH"
+        [ "$was_active" -eq 1 ] && systemctl start gost.service 2>/dev/null || true
+        rm -rf "$d"
+        return 1
+    fi
+    if ! "$BINARY_PATH" -V >/dev/null 2>&1; then
+        echo "❌ 新二进制安装后无法运行，正在恢复旧版本..."
+        [ -n "$old_bin" ] && [ -f "$old_bin" ] && install -m 0755 "$old_bin" "$BINARY_PATH"
+        [ "$was_active" -eq 1 ] && systemctl start gost.service 2>/dev/null || true
+        rm -rf "$d"
+        return 1
+    fi
     rm -rf "$d"
 
     echo "✅ GOST $v 安装完成。"
     write_systemd
     [ -f "$CONFIG_FILE" ] && restart_gost
 }
+
 
 update_gost() {
     local cur new
@@ -234,6 +356,15 @@ Restart=on-failure
 RestartSec=3
 LimitNOFILE=1048576
 NoNewPrivileges=true
+# V2.5 加固：整个文件系统只读，仅 $CONFIG_DIR 可写；/tmp 私有。
+# 证书只读即可，放在 /etc/letsencrypt 等位置不受影响；若 GOST 需要
+# 往别处写文件，把路径追加到 ReadWritePaths。不要再加 ProtectHome，
+# 否则放在 /root 或 /home 下的证书会被挡住。
+ProtectSystem=strict
+ReadWritePaths=$CONFIG_DIR
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
 
 [Install]
 WantedBy=multi-user.target
@@ -248,6 +379,7 @@ validate_config_file() {
     [ -f "$f" ] || return 1
 
     # GOST 根据扩展名识别配置类型，临时文件必须以 .yaml/.yml/.json 结尾。
+    # 校验依赖 GOST v3 的 -C <file> -O yaml；换 GOST 大版本时先在测试机验证该命令。
     case "$f" in
         *.yaml|*.yml|*.json) ;;
         *) echo "❌ 临时配置扩展名错误：$f"; return 1;;
@@ -281,22 +413,44 @@ restart_gost() {
 
 # ---------------- YAML 生成 ----------------
 
-yaml_q() { printf '"%s"' "$1"; }
+# Properly quote a string for YAML double-quoted scalars.
+yaml_q() { local v="$1"; v="${v//\\/\\\\}"; v="${v//\"/\\\"}"; printf '"%s"' "$v"; }
 
 generate_yaml() {
     init_dirs
+    # 先以 0600 创建，避免 umask 022 下出现短暂的 0644 窗口。
+    install -m 600 /dev/null "$TMP_CONFIG" || return 1
     cat > "$TMP_CONFIG" <<'EOF'
-# GOST V3 configuration generated by gost-v3-manager V2.4
+# GOST V3 configuration generated by gost.sh V2.8
 # DO NOT EDIT MANUALLY.
 services:
 EOF
 
-    local name type port host tport transport secure sni path ws_host cert key ca
+    local name type port host tport transport secure sni path ws_host cert key ca fhost fport
     local taddr
     local need_chains=0
 
-    while IFS='|' read -r name type port host tport transport secure sni path ws_host cert key ca; do
+    while IFS='|' read -r name type port host tport transport secure sni path ws_host cert key ca fhost fport || [ -n "$name" ]; do
         [ -n "$name" ] || continue
+        # V2.5：数据库被手改/旧版写坏时不要静默丢任务——直接失败，
+        # apply_yaml() 会回滚 DB，旧配置不受影响。
+        valid_port "$port" || { echo "❌ 任务 $name 的监听端口无效：${port:-空}"; return 1; }
+        case "$type" in
+            tcp|udp)
+                valid_port "$tport" || { echo "❌ 任务 $name 的目标端口无效：${tport:-空}"; return 1; }
+                ;;
+            relay_server|relay_client)
+                valid_transport "$transport" || { echo "❌ 任务 $name 的传输方式无效：${transport:-空}（只允许 tls/ws/wss）"; return 1; }
+                [ "$type" = "relay_client" ] && { valid_port "$tport" || { echo "❌ 任务 $name 的目标端口无效：${tport:-空}"; return 1; }; }
+                if [ "$type" = "relay_client" ] && [ -n "$fhost" ]; then
+                    valid_port "$fport" || { echo "❌ 任务 $name 的最终目标端口无效：${fport:-空}"; return 1; }
+                fi
+                ;;
+            *)
+                echo "❌ 任务 $name 的类型无效：$type"
+                return 1
+                ;;
+        esac
 
         case "$type" in
             tcp)
@@ -311,7 +465,7 @@ EOF
     forwarder:
       nodes:
         - name: "target-${name}"
-          addr: "${taddr}"
+          addr: $(yaml_q "$taddr")
 EOF
                 ;;
             udp)
@@ -326,7 +480,7 @@ EOF
     forwarder:
       nodes:
         - name: "target-${name}"
-          addr: "${taddr}"
+          addr: $(yaml_q "$taddr")
 EOF
                 ;;
             relay_server)
@@ -341,12 +495,10 @@ EOF
                 if [ "$transport" = "ws" ] || [ "$transport" = "wss" ]; then
                     cat >> "$TMP_CONFIG" <<EOF
       metadata:
-        path: "${path:-/ws}"
+        path: $(yaml_q "${path:-/ws}")
         enableCompression: false
 EOF
-                    [ -n "$ws_host" ] && cat >> "$TMP_CONFIG" <<EOF
-        host: "${ws_host}"
-EOF
+                    [ -n "$ws_host" ] && printf '        host: %s\n' "$(yaml_q "$ws_host")" >> "$TMP_CONFIG"
                 fi
 
                 if [ "$transport" = "tls" ] || [ "$transport" = "wss" ]; then
@@ -354,9 +506,9 @@ EOF
                         cat >> "$TMP_CONFIG" <<EOF
       tls:
 EOF
-                        [ -n "$cert" ] && printf '        certFile: "%s"\n' "$cert" >> "$TMP_CONFIG"
-                        [ -n "$key" ]  && printf '        keyFile: "%s"\n' "$key" >> "$TMP_CONFIG"
-                        [ -n "$ca" ]   && printf '        caFile: "%s"\n' "$ca" >> "$TMP_CONFIG"
+                        [ -n "$cert" ] && printf '        certFile: %s\n' "$(yaml_q "$cert")" >> "$TMP_CONFIG"
+                        [ -n "$key" ]  && printf '        keyFile: %s\n' "$(yaml_q "$key")" >> "$TMP_CONFIG"
+                        [ -n "$ca" ]   && printf '        caFile: %s\n' "$(yaml_q "$ca")" >> "$TMP_CONFIG"
                     fi
                 fi
                 ;;
@@ -370,16 +522,29 @@ EOF
     listener:
       type: tcp
 EOF
+                if [ -n "$fhost" ]; then
+                    taddr="$(target_addr "$fhost" "$fport")"
+                    cat >> "$TMP_CONFIG" <<EOF
+    forwarder:
+      nodes:
+        - name: "target-${name}"
+          addr: $(yaml_q "$taddr")
+EOF
+                else
+                    echo "⚠️ 任务 $name（Relay 客户端）没有最终目标，转发不可用；请用菜单 5 编辑补充。" >&2
+                fi
                 need_chains=1
                 ;;
         esac
     done < "$DB_FILE"
 
-    # WS/WSS 的 path/host 属于 dialer.metadata；TLS/WSS 的证书参数属于 dialer.tls。
+    # Single chains generator (V2.4): the old version generated chains
+    # twice and deleted the first copy with sed; the first copy also
+    # emitted a duplicate dialer: block for WS/WSS.
     if [ "$need_chains" -eq 1 ]; then
         printf '\nchains:\n' >> "$TMP_CONFIG"
 
-        while IFS='|' read -r name type port host tport transport secure sni path ws_host cert key ca; do
+        while IFS='|' read -r name type port host tport transport secure sni path ws_host cert key ca fhost fport || [ -n "$name" ]; do
             [ "$type" = "relay_client" ] || continue
             taddr="$(target_addr "$host" "$tport")"
 
@@ -389,33 +554,35 @@ EOF
       - name: "hop-${name}"
         nodes:
           - name: "node-${name}"
-            addr: "${taddr}"
+            addr: $(yaml_q "$taddr")
             connector:
               type: relay
             dialer:
               type: ${transport}
 EOF
 
-            # tls 与 wss 都需要 tls 块（secure / SNI / 证书）
+            # WSS needs both tls: and metadata: under dialer.
+            # Old 2nd-pass generator only wrote metadata for ws/wss,
+            # silently dropping secure / SNI / CA / cert / key.
             if [ "$transport" = "tls" ] || [ "$transport" = "wss" ]; then
-                cat >> "$TMP_CONFIG" <<EOF
+                if [ "$transport" = "tls" ] || [ "$secure" = "true" ] || [ -n "$sni" ] || [ -n "$cert" ] || [ -n "$key" ] || [ -n "$ca" ]; then
+                    cat >> "$TMP_CONFIG" <<EOF
               tls:
                 secure: ${secure:-false}
 EOF
-                [ -n "$sni" ] && printf '                serverName: "%s"\n' "$sni" >> "$TMP_CONFIG"
-                [ -n "$cert" ] && printf '                certFile: "%s"\n' "$cert" >> "$TMP_CONFIG"
-                [ -n "$key" ] && printf '                keyFile: "%s"\n' "$key" >> "$TMP_CONFIG"
-                [ -n "$ca" ] && printf '                caFile: "%s"\n' "$ca" >> "$TMP_CONFIG"
+                    [ -n "$sni" ] && printf '                serverName: %s\n' "$(yaml_q "$sni")" >> "$TMP_CONFIG"
+                    [ -n "$cert" ] && printf '                certFile: %s\n' "$(yaml_q "$cert")" >> "$TMP_CONFIG"
+                    [ -n "$key" ] && printf '                keyFile: %s\n' "$(yaml_q "$key")" >> "$TMP_CONFIG"
+                    [ -n "$ca" ] && printf '                caFile: %s\n' "$(yaml_q "$ca")" >> "$TMP_CONFIG"
+                fi
             fi
-
-            # ws 与 wss 需要 metadata（path / host）
             if [ "$transport" = "ws" ] || [ "$transport" = "wss" ]; then
                 cat >> "$TMP_CONFIG" <<EOF
               metadata:
-                path: "${path:-/ws}"
+                path: $(yaml_q "${path:-/ws}")
                 enableCompression: false
 EOF
-                [ -n "$ws_host" ] && printf '                host: "%s"\n' "$ws_host" >> "$TMP_CONFIG"
+                [ -n "$ws_host" ] && printf '                host: %s\n' "$(yaml_q "$ws_host")" >> "$TMP_CONFIG"
             fi
         done < "$DB_FILE"
     fi
@@ -423,8 +590,36 @@ EOF
     chmod 600 "$TMP_CONFIG"
 }
 
+# DB snapshot, taken by create/edit/delete BEFORE they mutate the DB.
+# apply_yaml() restores it only when the new config fails validation
+# (config.yaml is untouched in that case, so DB+config stay in sync).
+# It must NOT be taken inside apply_yaml(): by then the caller has
+# already appended/replaced the DB, so a snapshot there is already
+# the bad state. See the rollback test in the review notes.
+DB_SNAPSHOT=""
+snapshot_db() {
+    DB_SNAPSHOT="$(mktemp "$CONFIG_DIR/registry.bak.XXXXXX")" || return 1
+    cp -a "$DB_FILE" "$DB_SNAPSHOT"
+}
+discard_db_snapshot() {
+    [ -n "$DB_SNAPSHOT" ] && rm -f "$DB_SNAPSHOT"
+    DB_SNAPSHOT=""
+}
+
 apply_yaml() {
-    generate_yaml
+    # V2.5：快照在校验通过后也不丢弃，要留到重启成功才丢弃——
+    # 重启失败回滚配置时，DB 也要一起回滚，否则下次生成又会产出
+    # 同一份起不来的配置。
+    generate_yaml || {
+        echo "❌ 生成新配置失败，数据库和配置文件均未改动。"
+        if [ -n "$DB_SNAPSHOT" ] && [ -f "$DB_SNAPSHOT" ]; then
+            cp -a "$DB_SNAPSHOT" "$DB_FILE"
+            chmod 600 "$DB_FILE"
+        fi
+        discard_db_snapshot
+        rm -f "$TMP_CONFIG"
+        return 1
+    }
 
     echo "🔍 使用 GOST 原生解析器检查新配置..."
     if ! validate_config_file "$TMP_CONFIG"; then
@@ -432,10 +627,18 @@ apply_yaml() {
         echo "---- GOST 输出 ----"
         "$BINARY_PATH" -C "$TMP_CONFIG" -O yaml 2>&1 || true
         echo "-------------------"
+        if [ -n "$DB_SNAPSHOT" ] && [ -f "$DB_SNAPSHOT" ]; then
+            cp -a "$DB_SNAPSHOT" "$DB_FILE"
+            chmod 600 "$DB_FILE"
+        fi
+        discard_db_snapshot
         rm -f "$TMP_CONFIG"
-        return 2
+        echo "↩️ 任务数据库已回滚到修改前，配置文件未被覆盖。"
+        return 1
     fi
 
+    local had_backup=0
+    [ -f "$CONFIG_FILE" ] && had_backup=1
     [ -f "$CONFIG_FILE" ] && cp -a "$CONFIG_FILE" "$BACKUP_CONFIG"
     mv -f "$TMP_CONFIG" "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
@@ -445,39 +648,52 @@ apply_yaml() {
 
     if [ -x "$BINARY_PATH" ]; then
         write_systemd
-        restart_gost
+        if restart_gost; then
+            discard_db_snapshot
+            return 0
+        fi
+        # V2.5：重启失败 = 新配置起不来，自动回滚配置 + DB。
+        echo "❌ 新配置导致 GOST 无法启动，正在回滚到旧配置..."
+        if [ "$had_backup" -eq 1 ] && [ -f "$BACKUP_CONFIG" ]; then
+            cp -a "$BACKUP_CONFIG" "$CONFIG_FILE"
+            chmod 600 "$CONFIG_FILE"
+            if [ -n "$DB_SNAPSHOT" ] && [ -f "$DB_SNAPSHOT" ]; then
+                cp -a "$DB_SNAPSHOT" "$DB_FILE"
+                chmod 600 "$DB_FILE"
+            fi
+            discard_db_snapshot
+            echo "↩️ 已恢复旧配置，正在用旧配置重新启动..."
+            restart_gost || true
+            echo "↩️ 已回滚到修改前的配置和任务数据库（旧配置见 $BACKUP_CONFIG）。"
+        else
+            # 没有旧配置可回滚（通常是第一个任务）：DB 若回滚会和新配置
+            # 脱节，所以两者都保留，只报错，让用户按日志修配置。
+            discard_db_snapshot
+            echo "⚠️ 没有旧配置可回滚，新配置和任务数据库均已保留，请按上方日志排查。"
+        fi
+        return 1
     fi
+    discard_db_snapshot
+    return 0
 }
+
 
 # ---------------- Registry / 任务 ----------------
 
-DB_BAK="$DB_FILE.bak"
-
-# 修改任务数据库前先备份；新配置未通过 GOST 解析（apply_yaml 返回 2）时恢复，
-# 避免数据库与正在运行的 config.yaml 不一致。
-db_backup() { cp -p "$DB_FILE" "$DB_BAK" 2>/dev/null; chmod 600 "$DB_BAK" 2>/dev/null; }
-apply_or_rollback() {
-    local rc
-    apply_yaml
-    rc=$?
-    if [ "$rc" -eq 2 ] && [ -f "$DB_BAK" ]; then
-        cp -f "$DB_BAK" "$DB_FILE" && chmod 600 "$DB_FILE"
-        echo "↩️ 已回滚任务数据库，本次修改未生效。"
-    fi
-    return "$rc"
-}
-
 list_tasks() {
-    local i=1 name type port host tport transport secure sni path ws_host cert key ca
+    local i=1 name type port host tport transport secure sni path ws_host cert key ca fhost fport ft
     [ -s "$DB_FILE" ] || { echo "📭 没有任务。"; return 1; }
 
-    while IFS='|' read -r name type port host tport transport secure sni path ws_host cert key ca; do
+    while IFS='|' read -r name type port host tport transport secure sni path ws_host cert key ca fhost fport || [ -n "$name" ]; do
         [ -n "$name" ] || continue
         case "$type" in
             tcp) echo "$i. [TCP]       $name :$port -> $(target_addr "$host" "$tport")";;
             udp) echo "$i. [UDP]       $name :$port -> $(target_addr "$host" "$tport")";;
             relay_server) echo "$i. [Relay服务端] $name :$port -> $transport ${path:-}";;
-            relay_client) echo "$i. [Relay客户端] $name :$port -> $(target_addr "$host" "$tport") / $transport";;
+            relay_client)
+                ft="⚠️ 未设置最终目标"
+                [ -n "$fhost" ] && ft="$(target_addr "$fhost" "$fport")"
+                echo "$i. [Relay客户端] $name :$port -> $ft（经 $(target_addr "$host" "$tport") / $transport）";;
         esac
         i=$((i+1))
     done < "$DB_FILE"
@@ -485,7 +701,7 @@ list_tasks() {
 
 name_by_index() {
     local want="$1" i=1 name
-    while IFS='|' read -r name _; do
+    while IFS='|' read -r name _ || [ -n "$name" ]; do
         [ -n "$name" ] || continue
         [ "$i" -eq "$want" ] && { printf '%s' "$name"; return 0; }
         i=$((i+1))
@@ -493,12 +709,34 @@ name_by_index() {
     return 1
 }
 
+# 编辑用：回车保持当前传输方式。结果放 SELECTED_TRANSPORT，
+# 不用命令替换，避免菜单被吞进变量（同 V2.4 修掉的 read_transport 问题）。
+choose_transport() {
+    local current="$1" x
+    echo "当前传输方式：${current:-未设置}" >&2
+    echo "1. TLS" >&2
+    echo "2. WebSocket (WS)" >&2
+    echo "3. WebSocket over TLS (WSS)" >&2
+    read -r -p "选择传输方式 [保持 ${current}]: " x || return 1
+    case "$x" in
+        "") SELECTED_TRANSPORT="$current";;
+        1) SELECTED_TRANSPORT=tls;;
+        2) SELECTED_TRANSPORT=ws;;
+        3) SELECTED_TRANSPORT=wss;;
+        *) return 1;;
+    esac
+}
+
 read_transport() {
     local x
-    echo "1. TLS"
-    echo "2. WebSocket (WS)"
-    echo "3. WebSocket over TLS (WSS)"
-    read -r -p "选择传输方式: " x
+    # FIX (V2.4, 高危): 菜单必须走 stderr。原版 echo 走 stdout，
+    # 调用处 transport="$(read_transport)" 会把三行菜单也吞进
+    # transport，导致数据库行变成多行、YAML 生成失败，
+    # Relay 服务端/客户端根本建不出来。
+    echo "1. TLS" >&2
+    echo "2. WebSocket (WS)" >&2
+    echo "3. WebSocket over TLS (WSS)" >&2
+    read -r -p "选择传输方式: " x || return 1
     case "$x" in
         1) echo tls;;
         2) echo ws;;
@@ -514,27 +752,28 @@ create_task() {
     echo "2. UDP 本地转发"
     echo "3. Relay 服务端"
     echo "4. Relay 客户端"
-    local choice name port host tport transport secure sni path ws_host cert key ca
-    read -r -p "选择 (1-4): " choice
-    read -r -p "任务名称: " name
+    local choice name port host tport transport secure sni path ws_host cert key ca x fhost fport
+    read -r -p "选择 (1-4): " choice || return 1
+    case "$choice" in 1|2|3|4) ;; *) echo "❌ 无效选择。"; return 1;; esac
+    read -r -p "任务名称: " name || return 1
 
     valid_name "$name" || { echo "❌ 名称只能使用字母、数字、_、-"; return 1; }
     valid_db_value "$name" || { echo "❌ 名称包含不允许的字符。"; return 1; }
     name_exists "$name" && { echo "❌ 名称已存在。"; return 1; }
 
-    db_backup
     case "$choice" in
         1|2)
             choose_listen_port "本机监听端口" || return 1
             port="$SELECTED_PORT"
             read -r -p "目标地址: " host
-            [ -n "$host" ] && valid_db_value "$host" || { echo "❌ 目标地址不能为空，且不能包含 | 或换行符。"; return 1; }
             read -r -p "目标端口: " tport
             valid_port "$tport" || { echo "❌ 目标端口无效。"; return 1; }
+            valid_db_value "$host" && [ -n "$host" ] || { echo "❌ 目标地址不能为空，且不能包含 | 或换行符。"; return 1; }
+            snapshot_db || return 1
             if [ "$choice" = 1 ]; then
-                printf '%s|tcp|%s|%s|%s||||||||\n' "$name" "$port" "$host" "$tport" >> "$DB_FILE"
+                db_row "$name" tcp "$port" "$host" "$tport" >> "$DB_FILE"
             else
-                printf '%s|udp|%s|%s|%s||||||||\n' "$name" "$port" "$host" "$tport" >> "$DB_FILE"
+                db_row "$name" udp "$port" "$host" "$tport" >> "$DB_FILE"
             fi
             ;;
         3)
@@ -554,22 +793,27 @@ create_task() {
                 [[ "$path" == /* ]] || path="/$path"
                 read -r -p "WS Host（可留空）: " ws_host
             fi
-            printf '%s|relay_server|%s||%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-                "$name" "$port" "$port" "$transport" "$secure" "$sni" "$path" "$ws_host" "$cert" "$key" "$ca" >> "$DB_FILE"
+            valid_db_values "$path" "$ws_host" "$cert" "$key" "$ca" || { echo "❌ 证书/路径/Host 不能包含 | 或换行符。"; return 1; }
+            snapshot_db || return 1
+            db_row "$name" relay_server "$port" "" "$port" "$transport" "$secure" "$sni" "$path" "$ws_host" "$cert" "$key" "$ca" >> "$DB_FILE"
             ;;
         4)
             choose_listen_port "Relay 客户端本机监听端口" || return 1
             port="$SELECTED_PORT"
             read -r -p "远端 Relay 地址: " host
-            [ -n "$host" ] && valid_db_value "$host" || { echo "❌ 远端地址不能为空，且不能包含 | 或换行符。"; return 1; }
             read -r -p "远端 Relay 端口: " tport
             valid_port "$tport" || { echo "❌ 远端端口无效。"; return 1; }
+            valid_db_value "$host" && [ -n "$host" ] || { echo "❌ 远端 Relay 地址不能为空，且不能包含 | 或换行符。"; return 1; }
+            read -r -p "最终目标地址（经 Relay 转发到的目标）: " fhost
+            read -r -p "最终目标端口: " fport
+            valid_db_value "$fhost" && [ -n "$fhost" ] || { echo "❌ 最终目标地址不能为空，且不能包含 | 或换行符。"; return 1; }
+            valid_port "$fport" || { echo "❌ 最终目标端口无效。"; return 1; }
             transport="$(read_transport)" || { echo "❌ 选择无效。"; return 1; }
 
             secure="false"; sni=""; path="/ws"; ws_host=""; cert=""; key=""; ca=""
             if [ "$transport" = "tls" ] || [ "$transport" = "wss" ]; then
                 read -r -p "验证服务器证书？(y/n，默认 n): " x
-                [ "$x" = "y" ] && secure="true"
+                is_yes "$x" && secure="true"
                 read -r -p "TLS ServerName/SNI（可留空）: " sni
                 read -r -p "CA 文件（可留空，用于证书锁定）: " ca
             fi
@@ -579,22 +823,24 @@ create_task() {
                 [[ "$path" == /* ]] || path="/$path"
                 read -r -p "WS Host（可留空）: " ws_host
             fi
-            printf '%s|relay_client|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-                "$name" "$port" "$host" "$tport" "$transport" "$secure" "$sni" "$path" "$ws_host" "$cert" "$key" "$ca" >> "$DB_FILE"
+            valid_db_values "$sni" "$path" "$ws_host" "$cert" "$key" "$ca" || { echo "❌ SNI/证书/路径/Host 不能包含 | 或换行符。"; return 1; }
+            snapshot_db || return 1
+            db_row "$name" relay_client "$port" "$host" "$tport" "$transport" "$secure" "$sni" "$path" "$ws_host" "$cert" "$key" "$ca" "$fhost" "$fport" >> "$DB_FILE"
             ;;
         *) echo "❌ 无效选择。"; return 1;;
     esac
 
-    apply_or_rollback
+    apply_yaml
 }
 
 
 edit_task() {
     list_tasks || return 0
 
-    local n name line
-    local old_name type old_port host tport transport secure sni path ws_host cert key ca
-    local new_name new_port new_host new_tport tmp x
+    local n name line cur_name cur_type
+    local old_name type old_port host tport transport secure sni path ws_host cert key ca fhost fport
+    local new_name new_port new_host new_tport tmp x new_fhost new_fport
+    local new_transport new_secure new_sni new_path new_ws_host new_cert new_key new_ca
 
     read -r -p "选择要编辑的任务编号: " n
     name="$(name_by_index "$n" 2>/dev/null || true)"
@@ -603,7 +849,15 @@ edit_task() {
     line="$(awk -F'|' -v n="$name" '$1==n{print; exit}' "$DB_FILE")"
     [ -n "$line" ] || { echo "❌ 找不到任务记录。"; return 1; }
 
-    IFS='|' read -r old_name type old_port host tport transport secure sni path ws_host cert key ca <<< "$line"
+    IFS='|' read -r old_name type old_port host tport transport secure sni path ws_host cert key ca fhost fport <<< "$line"
+
+    # V2.5：先把旧值都抄一份到 new_*，Relay 分支再逐项改。
+    # 注意下面的重写循环必须用 cur_* 变量名，不能再复用 transport 等，
+    # 否则一读行就把刚改好的新值覆盖掉（原版 edit_task 就有这个隐患，
+    # 只是 TCP/UDP 的 transport 本来就是空的，才没暴露）。
+    new_transport="$transport"; new_secure="$secure"; new_sni="$sni"
+    new_path="$path"; new_ws_host="$ws_host"; new_cert="$cert"; new_key="$key"; new_ca="$ca"
+    new_fhost="$fhost"; new_fport="$fport"
 
     echo
     echo "========== 编辑任务：$old_name =========="
@@ -620,7 +874,7 @@ edit_task() {
     new_port="$SELECTED_PORT"
 
     case "$type" in
-        tcp|udp|relay_client)
+        tcp|udp)
             read -r -p "目标地址 [${host}]: " new_host
             new_host="${new_host:-$host}"
             valid_db_value "$new_host" && [ -n "$new_host" ] || {
@@ -632,9 +886,89 @@ edit_task() {
             new_tport="${new_tport:-$tport}"
             valid_port "$new_tport" || { echo "❌ 目标端口无效。"; return 1; }
             ;;
+        relay_client)
+            read -r -p "远端 Relay 地址 [${host}]: " new_host
+            new_host="${new_host:-$host}"
+            valid_db_value "$new_host" && [ -n "$new_host" ] || {
+                echo "❌ 目标地址不能为空，且不能包含 | 或换行符。"
+                return 1
+            }
+
+            read -r -p "目标端口 [${tport}]: " new_tport
+            new_tport="${new_tport:-$tport}"
+            valid_port "$new_tport" || { echo "❌ 目标端口无效。"; return 1; }
+
+            read -r -p "最终目标地址 [${fhost}]: " new_fhost
+            new_fhost="${new_fhost:-$fhost}"
+            valid_db_value "$new_fhost" && [ -n "$new_fhost" ] || {
+                echo "❌ 最终目标地址不能为空，且不能包含 | 或换行符。"
+                return 1
+            }
+            read -r -p "最终目标端口 [${fport}]: " new_fport
+            new_fport="${new_fport:-$fport}"
+            valid_port "$new_fport" || { echo "❌ 最终目标端口无效。"; return 1; }
+
+            choose_transport "$transport" || { echo "❌ 选择无效。"; return 1; }
+            new_transport="$SELECTED_TRANSPORT"
+
+            if [ "$new_transport" = "tls" ] || [ "$new_transport" = "wss" ]; then
+                read -r -p "验证服务器证书？(y/n，当前 ${secure:-false}): " x
+                if [ -n "$x" ]; then
+                    is_yes "$x" && new_secure="true" || new_secure="false"
+                fi
+                read -r -p "TLS ServerName/SNI [${sni}]: " new_sni
+                new_sni="${new_sni:-$sni}"
+                valid_db_value "$new_sni" || { echo "❌ SNI 不能包含 | 或换行符。"; return 1; }
+                read -r -p "证书文件 [${cert}]: " new_cert
+                new_cert="${new_cert:-$cert}"
+                valid_db_value "$new_cert" || { echo "❌ 证书路径不能包含 | 或换行符。"; return 1; }
+                read -r -p "私钥文件 [${key}]: " new_key
+                new_key="${new_key:-$key}"
+                valid_db_value "$new_key" || { echo "❌ 私钥路径不能包含 | 或换行符。"; return 1; }
+                read -r -p "CA 文件 [${ca}]: " new_ca
+                new_ca="${new_ca:-$ca}"
+                valid_db_value "$new_ca" || { echo "❌ CA 路径不能包含 | 或换行符。"; return 1; }
+            fi
+            if [ "$new_transport" = "ws" ] || [ "$new_transport" = "wss" ]; then
+                read -r -p "WS Path [${path:-/ws}]: " new_path
+                new_path="${new_path:-$path}"
+                [ -n "$new_path" ] || new_path="/ws"
+                [[ "$new_path" == /* ]] || new_path="/$new_path"
+                valid_db_value "$new_path" || { echo "❌ WS Path 不能包含 | 或换行符。"; return 1; }
+                read -r -p "WS Host [${ws_host}]: " new_ws_host
+                new_ws_host="${new_ws_host:-$ws_host}"
+                valid_db_value "$new_ws_host" || { echo "❌ WS Host 不能包含 | 或换行符。"; return 1; }
+            fi
+            ;;
         relay_server)
+            # 服务端没有目标地址；tport 在数据库里就是监听端口的副本，跟随新端口。
             new_host="$host"
-            new_tport="$tport"
+            new_tport="$new_port"
+
+            choose_transport "$transport" || { echo "❌ 选择无效。"; return 1; }
+            new_transport="$SELECTED_TRANSPORT"
+
+            if [ "$new_transport" = "tls" ] || [ "$new_transport" = "wss" ]; then
+                read -r -p "证书文件路径 [${cert}]: " new_cert
+                new_cert="${new_cert:-$cert}"
+                valid_db_value "$new_cert" || { echo "❌ 证书路径不能包含 | 或换行符。"; return 1; }
+                read -r -p "私钥文件路径 [${key}]: " new_key
+                new_key="${new_key:-$key}"
+                valid_db_value "$new_key" || { echo "❌ 私钥路径不能包含 | 或换行符。"; return 1; }
+                read -r -p "CA 文件路径 [${ca}]: " new_ca
+                new_ca="${new_ca:-$ca}"
+                valid_db_value "$new_ca" || { echo "❌ CA 路径不能包含 | 或换行符。"; return 1; }
+            fi
+            if [ "$new_transport" = "ws" ] || [ "$new_transport" = "wss" ]; then
+                read -r -p "WS Path [${path:-/ws}]: " new_path
+                new_path="${new_path:-$path}"
+                [ -n "$new_path" ] || new_path="/ws"
+                [[ "$new_path" == /* ]] || new_path="/$new_path"
+                valid_db_value "$new_path" || { echo "❌ WS Path 不能包含 | 或换行符。"; return 1; }
+                read -r -p "WS Host [${ws_host}]: " new_ws_host
+                new_ws_host="${new_ws_host:-$ws_host}"
+                valid_db_value "$new_ws_host" || { echo "❌ WS Host 不能包含 | 或换行符。"; return 1; }
+            fi
             ;;
         *)
             echo "❌ 不支持的任务类型：$type"
@@ -655,57 +989,61 @@ edit_task() {
             echo "类型：Relay 服务端（不涉及目标地址）"
             ;;
     esac
-    read -r -p "确认保存并应用？(y/n): " x
-    [ "$x" = y ] || { echo "已取消，未修改任务。"; return 0; }
+    if [ "$type" = "relay_client" ]; then
+        echo "最终目标：${fhost:-（空）}:${fport} -> ${new_fhost}:${new_fport}"
+    fi
+    case "$type" in
+        relay_server|relay_client)
+            echo "传输方式：$transport -> $new_transport"
+            if [ "$type" = "relay_client" ] && { [ "$new_transport" = "tls" ] || [ "$new_transport" = "wss" ]; }; then
+                echo "证书校验：${secure:-false} -> $new_secure"
+                echo "SNI：${sni:-（空）} -> ${new_sni:-（空）}"
+            fi
+            [ "$new_transport" = "ws" ] || [ "$new_transport" = "wss" ] && echo "WS Path：${path:-/ws} -> ${new_path:-/ws}"
+            [ "$new_transport" = "ws" ] || [ "$new_transport" = "wss" ] && echo "WS Host：${ws_host:-（空）} -> ${new_ws_host:-（空）}"
+            ;;
+    esac
+    confirm "确认保存并应用？" || { echo "已取消，未修改任务。"; return 0; }
 
-    db_backup
     tmp="$(mktemp "$CONFIG_DIR/registry.XXXXXX")" || return 1
     while IFS= read -r line || [ -n "$line" ]; do
-        IFS='|' read -r name type port host tport transport secure sni path ws_host cert key ca <<< "$line"
-        if [ "$name" = "$old_name" ]; then
-            printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-                "$new_name" "$type" "$new_port" "$new_host" "$new_tport" \
-                "$transport" "$secure" "$sni" "$path" "$ws_host" "$cert" "$key" "$ca" >> "$tmp"
+        IFS='|' read -r cur_name cur_type _ <<< "$line"
+        if [ "$cur_name" = "$old_name" ]; then
+            db_row "$new_name" "$cur_type" "$new_port" "$new_host" "$new_tport" \
+                "$new_transport" "$new_secure" "$new_sni" "$new_path" "$new_ws_host" \
+                "$new_cert" "$new_key" "$new_ca" "$new_fhost" "$new_fport" >> "$tmp"
         else
             printf '%s\n' "$line" >> "$tmp"
         fi
     done < "$DB_FILE"
 
     chmod 600 "$tmp"
+    snapshot_db || { rm -f "$tmp"; return 1; }
     mv -f "$tmp" "$DB_FILE"
-    apply_or_rollback
+    apply_yaml
 }
+
 
 delete_task() {
     list_tasks || return 0
-    local n name tmp x
+    local n name tmp
     read -r -p "删除任务编号: " n
     name="$(name_by_index "$n" 2>/dev/null || true)"
     [ -n "$name" ] || { echo "❌ 无效。"; return 1; }
-    read -r -p "确认删除 [$name]？(y/n): " x
-    [ "$x" = y ] || return 0
-    db_backup
+    confirm "确认删除 [$name]？" || return 0
     tmp="$(mktemp "$CONFIG_DIR/registry.XXXXXX")" || return 1
     awk -F'|' -v n="$name" '$1!=n{print}' "$DB_FILE" > "$tmp"
-    chmod 600 "$tmp"
+    snapshot_db || { rm -f "$tmp"; return 1; }
     mv -f "$tmp" "$DB_FILE"
-    apply_or_rollback
+    apply_yaml
 }
 
 
 # ---------------- 节点查找 ----------------
 
-# 直接解析 config.yaml（兼容非本脚本生成的 GOST YAML），不依赖任务数据库。
-# 解析对象：
-#   - services[]：服务名、入口监听地址(addr)、handler/listener 类型、handler.chain
-#   - services[].forwarder.nodes[] 或 forwarder.hop：目标节点 name / addr
-#   - chains[].hops[].nodes[] 以及顶层 hops[].nodes[]：链路节点 name / addr / dialer.type
-# 匹配规则（文本不区分大小写）：
-#   服务名、节点名、地址中的主机部分：子串匹配；入口端口、节点端口：精确匹配。
-# 说明：使用缩进路径栈识别层级，因此 services 与 forwarder.nodes 不会再互相混淆。
-# 限制：不支持 flow 写法（如 nodes: [{...}]）和 JSON 配置，需使用常规块状 YAML。
 search_nodes() {
-    local keyword results count
+    local keyword matched_file name type port host tport transport secure sni path ws_host cert key ca fhost fport
+    local count=0
 
     [ -f "$CONFIG_FILE" ] || {
         echo "❌ GOST 配置文件不存在：$CONFIG_FILE"
@@ -718,200 +1056,697 @@ search_nodes() {
         return 1
     }
 
-    results="$(awk -v query="$keyword" '
-        BEGIN { q = tolower(query); sq = "\047"; sp = 0 }
+    matched_file="$(mktemp "$CONFIG_DIR/node-search.XXXXXX")" || {
+        echo "❌ 无法创建临时查找文件。"
+        return 1
+    }
 
-        # ---------- 工具函数 ----------
-        function clean(v) {
-            sub(/^[ \t]+/, "", v)
-            if (substr(v, 1, 1) == "\"") {
-                v = substr(v, 2); i = index(v, "\""); if (i > 0) v = substr(v, 1, i - 1)
-            } else if (substr(v, 1, 1) == sq) {
-                v = substr(v, 2); i = index(v, sq); if (i > 0) v = substr(v, 1, i - 1)
-            } else {
-                sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v)
-            }
-            return v
+    # FIX (V2.5) —— 入口端口查不到的根因，见函数内注释。
+    # 原版只在 nodes: 下找节点 name/addr，且 in_nodes 退出条件
+    # 只有行首顶格 (/^[^[:space:]#]/)，而 service 条目是缩进 2 格
+    # 的 "  - name:"，所以 in_nodes 跨 service 一直为真：
+    #   1) 下一个 service 的 "- name: tcp-XXX" / "addr: :18081"
+    #      被误当成一个节点，flush 时写出 "tcp-XXX"（只剥 target-/node-，
+    #      不剥 tcp-），随后按任务名 grep -Fx 精确匹配必然失败，
+    #      于是报“配置中存在匹配节点，但任务数据库中没有对应任务记录”；
+    #   2) 第一个 service 的入口端口在 nodes: 之前，根本不在
+    #      节点 name/addr 里，查 18080 只会报“没有找到包含关键字的配置节点”；
+    #   3) relay_server 根本没有 nodes:，永远查不到。
+    # 新版按 service/chain 分组：service 名、service addr（入口端口）、
+    # 其下 nodes 的 name/addr 任一命中即算该任务命中；新 service /
+    # 顶格行（chains:）出现时立即结束上一组，service 名/addr 不再
+    # 被误读成节点。
+    awk -v query="$keyword" '
+        BEGIN {
+            q = tolower(query)
+            svc = ""; svc_matched = 0
+            node = ""; node_addr = ""
+            in_nodes = 0
         }
-        function path(   i, s) {
-            s = ""
-            for (i = 1; i <= sp; i++) s = s (i > 1 ? "/" : "") st_key[i]
-            return s
+        function trim_quotes(value) {
+            sub(/^[[:space:]]*/, "", value)
+            sub(/[[:space:]]*$/, "", value)
+            sub(/^"/, "", value)
+            sub(/"$/, "", value)
+            sub(/^'\''/, "", value)
+            sub(/'\''$/, "", value)
+            return value
         }
-        function lastport(a,   n, t) { n = split(a, t, ":"); return t[n] }
-        function hostof(a,   n) {
-            if (index(a, ":") == 0) return a
-            n = length(a) - length(lastport(a))
-            return substr(a, 1, n - 1)
+        # 只剥一个前缀：任务名本身可能以 udp-/chain- 等开头，连续剥会改名。
+        function strip_prefix(n) {
+            if (n ~ /^tcp-/) sub(/^tcp-/, "", n)
+            else if (n ~ /^udp-/) sub(/^udp-/, "", n)
+            else if (n ~ /^relay-server-/) sub(/^relay-server-/, "", n)
+            else if (n ~ /^relay-client-/) sub(/^relay-client-/, "", n)
+            else if (n ~ /^chain-/) sub(/^chain-/, "", n)
+            else if (n ~ /^target-/) sub(/^target-/, "", n)
+            else if (n ~ /^node-/) sub(/^node-/, "", n)
+            return n
         }
-        function tmatch(s) { return s != "" && index(tolower(s), q) > 0 }
-        function amatch(a) {
-            return a != "" && (tmatch(hostof(a)) || lastport(a) == query || tolower(a) == q)
+        function flush_node() {
+            if (node == "") return
+            if (index(tolower(node), q) > 0 ||
+                index(tolower(node_addr), q) > 0) svc_matched = 1
+            node = ""; node_addr = ""
         }
-        function find_hop(name,   h) {
-            for (h = 1; h <= hopN; h++) if (hop_top[h] && hop_name[h] == name) return h
-            return 0
+        function flush_service() {
+            flush_node()
+            if (svc != "" && svc_matched && !seen[svc]++) print svc
+            svc = ""; svc_matched = 0; in_nodes = 0
         }
-        function find_chain(name,   c) {
-            for (c = 1; c <= chN; c++) if (ch_name[c] == name) return c
-            return 0
+        /^[^[:space:]#]/ {
+            flush_service()
+            next
         }
-        # kind=1：forwarder 目标节点；kind=2：chain 链路节点
-        function add_nodes(h, kind,   j, t) {
-            if (hop_nn[h] + 0 == 0 && hop_name[h] != "") {
-                t = find_hop(hop_name[h]); if (t > 0) h = t
-            }
-            for (j = 1; j <= hop_nn[h] + 0; j++) {
-                if (kind == 1) {
-                    tn_n++; tn_name[tn_n] = hn_name[h, j]; tn_addr[tn_n] = hn_addr[h, j]
-                } else {
-                    cn_n++; cn_name[cn_n] = hn_name[h, j]; cn_addr[cn_n] = hn_addr[h, j]; cn_dial[cn_n] = hn_dial[h, j]
-                }
-            }
+        /^  - name:[[:space:]]*/ {
+            flush_service()
+            line = $0
+            sub(/^  - name:[[:space:]]*/, "", line)
+            svc = strip_prefix(trim_quotes(line))
+            if (index(tolower(svc), q) > 0) svc_matched = 1
+            next
         }
-        function collect(s,   j, t, c, k, cname) {
-            tn_n = 0; cn_n = 0
-            for (j = 1; j <= svc_nn[s] + 0; j++) {
-                tn_n++; tn_name[tn_n] = sn_name[s, j]; tn_addr[tn_n] = sn_addr[s, j]
-            }
-            if (svc_hop[s] != "") { t = find_hop(svc_hop[s]); if (t > 0) add_nodes(t, 1) }
-            cname = svc_chain[s]
-            if (cname != "") {
-                c = find_chain(cname)
-                if (c > 0) for (k = 1; k <= ch_nh[c] + 0; k++) add_nodes(ch_hop[c, k], 2)
-            }
+        !in_nodes && /^    addr:[[:space:]]*/ {
+            line = $0
+            sub(/^    addr:[[:space:]]*/, "", line)
+            if (index(tolower(trim_quotes(line)), q) > 0) svc_matched = 1
+            next
         }
-        function padlabel(l) {
-            if (l == "TCP" || l == "UDP") return "[" l "]       "
-            return "[" l "] "
+        /^[[:space:]]*nodes:[[:space:]]*$/ {
+            flush_node()
+            in_nodes = 1
+            next
         }
-
-        # ---------- 层级事件 ----------
-        function on_item_start(p,   np) {
-            if (p == "services/-") { svcN++; cur_s = svcN }
-            else if (p == "services/-/forwarder/nodes/-") { svc_nn[cur_s]++ }
-            else if (p == "hops/-") { hopN++; cur_h = hopN; hop_top[cur_h] = 1 }
-            else if (p == "chains/-") { chN++; cur_c = chN }
-            else if (p == "chains/-/hops/-") {
-                hopN++; cur_h = hopN; ch_nh[cur_c]++; ch_hop[cur_c, ch_nh[cur_c]] = cur_h
-            } else {
-                np = p; sub(/^chains\/-\//, "", np)
-                if (np == "hops/-/nodes/-") hop_nn[cur_h]++
-            }
+        in_nodes && /^[[:space:]]*-[[:space:]]+name:[[:space:]]*/ {
+            flush_node()
+            line = $0
+            sub(/^[[:space:]]*-[[:space:]]+name:[[:space:]]*/, "", line)
+            node = strip_prefix(trim_quotes(line))
+            next
         }
-        function on_scalar(p, v,   np) {
-            if      (p == "services/-/name")                       svc_name[cur_s] = v
-            else if (p == "services/-/addr")                       svc_addr[cur_s] = v
-            else if (p == "services/-/handler/type")               svc_htype[cur_s] = v
-            else if (p == "services/-/handler/chain")              svc_chain[cur_s] = v
-            else if (p == "services/-/listener/type")              svc_ltype[cur_s] = v
-            else if (p == "services/-/listener/chain" && svc_chain[cur_s] == "") svc_chain[cur_s] = v
-            else if (p == "services/-/listener/metadata/path")     svc_path[cur_s] = v
-            else if (p == "services/-/forwarder/hop")              svc_hop[cur_s] = v
-            else if (p == "services/-/forwarder/nodes/-/name")     sn_name[cur_s, svc_nn[cur_s]] = v
-            else if (p == "services/-/forwarder/nodes/-/addr")     sn_addr[cur_s, svc_nn[cur_s]] = v
-            else if (p == "chains/-/name")                         ch_name[cur_c] = v
-            else {
-                np = p; sub(/^chains\/-\//, "", np)
-                if      (np == "hops/-/name")                      hop_name[cur_h] = v
-                else if (np == "hops/-/nodes/-/name")              hn_name[cur_h, hop_nn[cur_h]] = v
-                else if (np == "hops/-/nodes/-/addr")              hn_addr[cur_h, hop_nn[cur_h]] = v
-                else if (np == "hops/-/nodes/-/dialer/type")       hn_dial[cur_h, hop_nn[cur_h]] = v
-            }
+        in_nodes && /^[[:space:]]+addr:[[:space:]]*/ {
+            line = $0
+            sub(/^[[:space:]]+addr:[[:space:]]*/, "", line)
+            node_addr = trim_quotes(line)
+            next
         }
-        function handle_kv(s, ind,   p, key, val, raw) {
-            p = index(s, ":")
-            if (p == 0) return
-            if (substr(s, p + 1, 1) != "" && substr(s, p + 1, 1) != " " && substr(s, p + 1, 1) != "\t") return
-            key = substr(s, 1, p - 1)
-            gsub(/^[ \t]+|[ \t]+$/, "", key); gsub(/"/, "", key); gsub(sq, "", key)
-            raw = substr(s, p + 1); sub(/^[ \t]+/, "", raw)
-            val = clean(raw)
-            if (val == "") { sp++; st_ind[sp] = ind; st_key[sp] = key }
-            else if (substr(raw, 1, 1) != "[" && substr(raw, 1, 1) != "{" && substr(raw, 1, 1) != "|" && substr(raw, 1, 1) != ">")
-                on_scalar(path() "/" key, val)
-        }
-
-        # ---------- 逐行解析 ----------
-        {
-            line = $0; sub(/\r$/, "", line)
-            if (line ~ /^[ \t]*(#|$)/) next
-            if (line ~ /^(---|\.\.\.)/) next
-            match(line, /^ */); ind = RLENGTH
-            body = substr(line, ind + 1)
-            if (body ~ /^-([ \t]|$)/) {
-                while (sp > 0 && (st_ind[sp] > ind || (st_ind[sp] == ind && st_key[sp] == "-"))) sp--
-                sp++; st_ind[sp] = ind; st_key[sp] = "-"
-                on_item_start(path())
-                rest = substr(body, 2); match(rest, /^[ \t]*/)
-                cpos = ind + 1 + RLENGTH; content = substr(rest, RLENGTH + 1)
-                if (content == "" || content ~ /^#/) next
-                handle_kv(content, cpos)
-            } else {
-                while (sp > 0 && st_ind[sp] >= ind) sp--
-                handle_kv(body, ind)
-            }
-        }
-
-        # ---------- 匹配并输出 ----------
         END {
-            n = 0
-            for (s = 1; s <= svcN; s++) {
-                if (svc_name[s] == "" && svc_addr[s] == "") continue
-                collect(s)
-                hit = tmatch(svc_name[s]) || amatch(svc_addr[s])
-                for (k = 1; !hit && k <= tn_n; k++) if (tmatch(tn_name[k]) || amatch(tn_addr[k])) hit = 1
-                for (k = 1; !hit && k <= cn_n; k++) if (tmatch(cn_name[k]) || amatch(cn_addr[k])) hit = 1
-                if (!hit) continue
-
-                name = svc_name[s]; label = ""
-                if      (name ~ /^tcp-/)          { label = "TCP";          sub(/^tcp-/, "", name) }
-                else if (name ~ /^udp-/)          { label = "UDP";          sub(/^udp-/, "", name) }
-                else if (name ~ /^relay-server-/) { label = "Relay服务端";  sub(/^relay-server-/, "", name) }
-                else if (name ~ /^relay-client-/) { label = "Relay客户端";  sub(/^relay-client-/, "", name) }
-                else if (svc_htype[s] == "relay" && tn_n == 0 && svc_chain[s] == "") label = "Relay服务端"
-                else if (svc_chain[s] != "")      label = "转发链"
-                else if (svc_htype[s] == "tcp")   label = "TCP"
-                else if (svc_htype[s] == "udp")   label = "UDP"
-                else if (svc_htype[s] != "")      label = toupper(svc_htype[s])
-                else                              label = "服务"
-
-                tg = ""
-                if (tn_n > 0) {
-                    for (k = 1; k <= tn_n; k++) tg = tg (k > 1 ? ", " : "") tn_addr[k]
-                } else if (cn_n > 0) {
-                    dial = ""
-                    for (k = 1; k <= cn_n; k++) {
-                        tg = tg (k > 1 ? " -> " : "") cn_addr[k]
-                        if (dial == "" && cn_dial[k] != "") dial = cn_dial[k]
-                    }
-                    if (dial != "") tg = tg " / " dial
-                } else {
-                    tg = svc_ltype[s]
-                    if (svc_path[s] != "") tg = tg " " svc_path[s]
-                }
-
-                n++
-                printf "%d. %s%s %s -> %s\n", n, padlabel(label), name, svc_addr[s], tg
-            }
+            flush_service()
         }
-    ' "$CONFIG_FILE")"
+    ' "$CONFIG_FILE" > "$matched_file"
 
-    if [ -z "$results" ]; then
+    if [ ! -s "$matched_file" ]; then
+        rm -f "$matched_file"
         echo "📭 没有找到包含关键字 [$keyword] 的配置节点。"
         return 0
     fi
 
-    count="$(printf '%s\n' "$results" | grep -c '')"
     echo
     echo "========== 查找结果 =========="
-    printf '%s\n' "$results"
+
+    # 按任务数据库原有顺序输出，序号仅对本次匹配结果连续编号。
+    while IFS='|' read -r name type port host tport transport secure sni path ws_host cert key ca fhost fport || [ -n "$name" ]; do
+        [ -n "$name" ] || continue
+        if grep -Fxq -- "$name" "$matched_file"; then
+            case "$type" in
+                tcp)
+                    printf '%s. [TCP]       %s :%s -> %s\n' \
+                        "$((count + 1))" "$name" "$port" "$(target_addr "$host" "$tport")"
+                    count=$((count + 1))
+                    ;;
+                udp)
+                    printf '%s. [UDP]       %s :%s -> %s\n' \
+                        "$((count + 1))" "$name" "$port" "$(target_addr "$host" "$tport")"
+                    count=$((count + 1))
+                    ;;
+                relay_server)
+                    printf '%s. [Relay服务端] %s :%s -> %s %s\n' \
+                        "$((count + 1))" "$name" "$port" "$transport" "${path:-}"
+                    count=$((count + 1))
+                    ;;
+                relay_client)
+                    printf '%s. [Relay客户端] %s :%s -> %s（经 %s / %s）\n' \
+                        "$((count + 1))" "$name" "$port" \
+                        "$([ -n "$fhost" ] && target_addr "$fhost" "$fport" || echo 未设置最终目标)" \
+                        "$(target_addr "$host" "$tport")" "$transport"
+                    count=$((count + 1))
+                    ;;
+            esac
+        fi
+    done < "$DB_FILE"
+
+    rm -f "$matched_file"
+
+    if [ "$count" -eq 0 ]; then
+        echo "📭 配置中存在匹配节点，但任务数据库中没有对应任务记录。"
+    else
+        echo
+        echo "共找到 $count 个匹配节点。"
+    fi
+}
+
+# ---------------- 扫描校验 / 导入 ----------------
+# V2.6 新增：扫描 /etc/gost/config.yaml 与 /etc/gost/.registry.db。
+# 四种情况（见 scan_validate_import）：
+#   1) 两者都空 -> 提示新建任务
+#   2) 只有 config.yaml -> 校验、提示调整、同意后规范化并导入生成 .registry.db
+#   3) 只有 .registry.db、没有 config.yaml -> 不做任何操作，反馈操作人清空
+#   4) 两者都有 -> 以 config.yaml 为基准校验、调整，再导入覆盖 .registry.db（旧内容不留存）
+# 原则：先扫描（只读）-> 报告 -> 确认 -> 备份 -> 操作 -> 事后自动校验。
+# “调整”的实现是导入到 DB 后用现有 generate_yaml/apply_yaml 重新生成
+# config.yaml，因此规范化后的格式就是本脚本生成的规范格式；手写配置里
+# 的多余字段、多余节点、孤儿 chain 等在重新生成时会被丢弃，确认前会列出。
+
+backup_file() {
+    local f="$1" ts bak
+    [ -f "$f" ] || return 0
+    ts="$(date +%Y%m%d%H%M%S 2>/dev/null || echo unknown)"
+    bak="${f}.bak.${ts}"
+    cp -a "$f" "$bak" || return 1
+    chmod 600 "$bak" 2>/dev/null || true
+    printf '%s' "$bak"
+}
+
+# 解析 config.yaml，输出中间格式到 $2，每行：
+# kind|raw_name|task|addr_raw|handler_type|handler_chain|listener_type|node_name|node_addr|node_count|path|ws_host|cert|key|ca|secure|sni|dialer_type
+# kind 为 service 或 chain。V2.7：解析与缩进无关——手写 YAML 常用不缩进
+# 序列（services: 后 - name: 顶格、nodes: 后 - name: 与 nodes: 同格），
+# 也处理带引号/不带引号的值和带中括号的 IPv4/IPv6 地址。服务、hop、
+# 节点条目按相对缩进区分（条目缩进 <= 当前服务/chain 条目缩进为新
+# 条目，> 为子条目），其余字段按上下文（handler/listener/nodes/
+# dialer/metadata/tls）区分。结构差异大的文件解析不到的字段会在
+# 校验阶段报“缺少 …”，不会被静默编造。
+parse_config_yaml() {
+    local cfg="$1" out="$2"
+    [ -f "$cfg" ] || return 1
+    awk '
+        function trim(v) {
+            sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
+            if (substr(v, 1, 1) == "\"") v = substr(v, 2)
+            if (length(v) > 0 && substr(v, length(v), 1) == "\"") v = substr(v, 1, length(v) - 1)
+            sq = sprintf("%c", 39)
+            if (substr(v, 1, 1) == sq) v = substr(v, 2)
+            if (length(v) > 0 && substr(v, length(v), 1) == sq) v = substr(v, 1, length(v) - 1)
+            sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
+            return v
+        }
+        # 只剥一个前缀：任务名本身可能以 udp-/chain- 等开头（如 tcp 任务 "udp-dns"）。
+        function strip_prefix(n) {
+            if (n ~ /^tcp-/) sub(/^tcp-/, "", n)
+            else if (n ~ /^udp-/) sub(/^udp-/, "", n)
+            else if (n ~ /^relay-server-/) sub(/^relay-server-/, "", n)
+            else if (n ~ /^relay-client-/) sub(/^relay-client-/, "", n)
+            else if (n ~ /^chain-/) sub(/^chain-/, "", n)
+            return n
+        }
+        function reset_svc() {
+            svc_raw = ""; svc_task = ""; svc_addr = ""
+            handler_type = ""; handler_chain = ""; listener_type = ""
+            node_name = ""; node_addr = ""; node_count = 0
+            ws_path = ""; ws_host = ""; cert = ""; key = ""; ca = ""
+            secure = ""; sni = ""; dialer_type = ""
+            in_nodes = 0; in_handler = 0; in_listener = 0
+            in_metadata = 0; in_tls = 0; in_dialer = 0
+            svc_ind = -1; in_hops = 0
+        }
+        function reset_chain() {
+            ch_raw = ""; ch_task = ""
+            node_name = ""; node_addr = ""; node_count = 0
+            ws_path = ""; ws_host = ""; cert = ""; key = ""; ca = ""
+            secure = ""; sni = ""; dialer_type = ""
+            in_nodes = 0; in_hops = 0; in_metadata = 0; in_tls = 0; in_dialer = 0
+            ch_ind = -1
+        }
+        function flush_svc() {
+            if (svc_raw == "") return
+            print "service|" svc_raw "|" svc_task "|" svc_addr "|" handler_type "|" handler_chain "|" listener_type "|" node_name "|" node_addr "|" node_count "|" ws_path "|" ws_host "|" cert "|" key "|" ca "|" secure "|" sni "|" dialer_type
+            reset_svc()
+        }
+        function flush_chain() {
+            if (ch_raw == "") return
+            print "chain|" ch_raw "|" ch_task "|" "" "|" "" "|" "" "|" "" "|" node_name "|" node_addr "|" node_count "|" ws_path "|" ws_host "|" cert "|" key "|" ca "|" secure "|" sni "|" dialer_type
+            reset_chain()
+        }
+        BEGIN {
+            section = ""
+            reset_svc(); reset_chain()
+            in_hops = 0
+        }
+        /^[ \t]*#/ { next }
+        /^[ \t]*$/ { next }
+        # 顶格行：只有非 "-" 开头的才是顶层键（services:/chains:/...）。
+        # 手写 YAML 的 "- name:" 常顶格，不能当成顶层键，否则服务会被丢弃。
+        /^[^ \t-]/ {
+            flush_svc(); flush_chain()
+            if ($0 ~ /^services:/) section = "services"
+            else if ($0 ~ /^chains:/) section = "chains"
+            else section = ""
+            next
+        }
+        {
+            match($0, /^ */); ind = RLENGTH
+            line = $0
+            item_ind = (section == "services" ? svc_ind : (section == "chains" ? ch_ind : -1))
+            # service / chain 条目：必须先于节点判断——下一个服务/chain
+            # 条目缩进 <= 当前条目（或尚未有当前条目），即使 in_nodes
+            # 仍为 1 也要先识别为新条目并 flush（flush 会清 in_nodes）。
+            # 缩进更深的 "- name:" 不是新条目，会落到后面的节点/hop 判断。
+            if (section == "services" && (svc_ind == -1 || ind <= svc_ind) && line ~ /^[ \t]*-[ \t]+name:/) {
+                flush_svc()
+                sub(/^[ \t]*-[ \t]+name:[ \t]*/, "", line)
+                svc_raw = trim(line); svc_task = strip_prefix(svc_raw)
+                svc_ind = ind
+                next
+            }
+            if (section == "chains" && (ch_ind == -1 || ind <= ch_ind) && line ~ /^[ \t]*-[ \t]+name:/) {
+                flush_chain()
+                sub(/^[ \t]*-[ \t]+name:[ \t]*/, "", line)
+                ch_raw = trim(line); ch_task = strip_prefix(ch_raw)
+                ch_ind = ind
+                next
+            }
+            # hop 条目：只记名，不作任务（缩进比 chain 条目深才到这里）
+            if (in_hops && !in_nodes && line ~ /^[ \t]*-[ \t]+name:/) next
+            # 节点条目：只保留第一个节点，其余计数。节点一定比所属
+            # 服务/chain 条目缩进更深（indentless 写法也如此），
+            # 下一个服务/chain 条目缩进 <= 当前条目，不会误判为节点。
+            if (in_nodes && ind > item_ind && line ~ /^[ \t]*-[ \t]+name:/) {
+                node_count++
+                if (node_count == 1) {
+                    sub(/^[ \t]*-[ \t]+name:[ \t]*/, "", line)
+                    node_name = trim(line)
+                    sub(/^target-/, "", node_name); sub(/^node-/, "", node_name)
+                }
+                next
+            }
+            if (line ~ /^[ \t]*nodes:[ \t]*$/) { in_nodes = 1; in_handler = 0; in_listener = 0; in_metadata = 0; in_tls = 0; next }
+            if (line ~ /^[ \t]*hops:[ \t]*$/) { in_hops = 1; next }
+            if (line ~ /^[ \t]*handler:[ \t]*$/) { in_handler = 1; in_listener = 0; in_dialer = 0; in_metadata = 0; in_tls = 0; next }
+            if (line ~ /^[ \t]*listener:[ \t]*$/) { in_listener = 1; in_handler = 0; in_metadata = 0; in_tls = 0; next }
+            if (line ~ /^[ \t]*forwarder:[ \t]*$/) { in_handler = 0; in_listener = 0; next }
+            if (line ~ /^[ \t]*dialer:[ \t]*$/) { in_dialer = 1; in_metadata = 0; in_tls = 0; next }
+            if (line ~ /^[ \t]*metadata:[ \t]*$/) { in_metadata = 1; in_tls = 0; next }
+            if (line ~ /^[ \t]*tls:[ \t]*$/) { in_tls = 1; in_metadata = 0; next }
+            if (line ~ /^[ \t]*type:[ \t]*/) {
+                sub(/^[ \t]*type:[ \t]*/, "", line)
+                v = tolower(trim(line))
+                if (in_dialer) dialer_type = v
+                else if (in_listener) listener_type = v
+                else if (in_handler) handler_type = v
+                next
+            }
+            if (line ~ /^[ \t]*addr:[ \t]*/) {
+                sub(/^[ \t]*addr:[ \t]*/, "", line)
+                v = trim(line)
+                if (in_nodes) { if (node_count == 1) node_addr = v }
+                else if (section == "services" && svc_raw != "") svc_addr = v
+                next
+            }
+            if (line ~ /^[ \t]*chain:[ \t]*/) {
+                sub(/^[ \t]*chain:[ \t]*/, "", line)
+                if (in_handler) handler_chain = trim(line)
+                next
+            }
+            if (line ~ /^[ \t]*path:[ \t]*/) {
+                sub(/^[ \t]*path:[ \t]*/, "", line)
+                if (in_metadata) ws_path = trim(line)
+                next
+            }
+            if (line ~ /^[ \t]*host:[ \t]*/) {
+                sub(/^[ \t]*host:[ \t]*/, "", line)
+                if (in_metadata) ws_host = trim(line)
+                next
+            }
+            if (line ~ /^[ \t]*certFile:[ \t]*/) {
+                sub(/^[ \t]*certFile:[ \t]*/, "", line)
+                if (in_tls) cert = trim(line)
+                next
+            }
+            if (line ~ /^[ \t]*keyFile:[ \t]*/) {
+                sub(/^[ \t]*keyFile:[ \t]*/, "", line)
+                if (in_tls) key = trim(line)
+                next
+            }
+            if (line ~ /^[ \t]*caFile:[ \t]*/) {
+                sub(/^[ \t]*caFile:[ \t]*/, "", line)
+                if (in_tls) ca = trim(line)
+                next
+            }
+            if (line ~ /^[ \t]*secure:[ \t]*/) {
+                sub(/^[ \t]*secure:[ \t]*/, "", line)
+                if (in_tls) secure = tolower(trim(line))
+                next
+            }
+            if (line ~ /^[ \t]*serverName:[ \t]*/) {
+                sub(/^[ \t]*serverName:[ \t]*/, "", line)
+                if (in_tls) sni = trim(line)
+                next
+            }
+        }
+        END { flush_svc(); flush_chain() }
+    ' "$cfg" > "$out"
+}
+
+# 解析目标地址 host:port。IPv6 用 [host]:port；其余取最后一个冒号。
+# 成功时输出 "host|port"，失败返回 1。
+parse_target_addr() {
+    local host="" port=""
+    if [[ "$1" == \[*\]*:* ]]; then
+        host="${1#\[}"; host="${host%%\]*}"
+        port="${1##*:}"
+    elif [[ "$1" == *:* ]]; then
+        host="${1%:*}"; port="${1##*:}"
+    else
+        return 1
+    fi
+    [ -n "$host" ] && valid_port "$port" || return 1
+    printf '%s|%s' "$host" "$port"
+}
+
+# 从解析文件生成 DB 格式的导入文件，并写问题报告。
+# $1 解析文件，$2 导入输出，$3 问题文件（每行以 ❌ 或 ⚠️ 开头）。
+# 全局输出：IMPORT_VALID、IMPORT_INVALID、IMPORT_WARNINGS。
+build_import_tsv() {
+    local parsed="$1" out="$2" issues="$3"
+    local kind raw task addr_raw htype hchain ltype node_name node_addr node_count
+    local path ws_host cert key ca secure sni dtype
+    local svc_type target parsed_host parsed_port warn_count=0
+    : > "$out"; : > "$issues"
+    IMPORT_VALID=0; IMPORT_INVALID=0; IMPORT_WARNINGS=0
+    declare -A seen_task=() seen_port=() chain_by_task=() chain_by_raw=() service_tasks=()
+    # 先登记所有 chain，供 relay_client 查找
+    while IFS='|' read -r kind raw task addr_raw htype hchain ltype node_name node_addr node_count path ws_host cert key ca secure sni dtype || [ -n "$kind" ]; do
+        [ "$kind" = "chain" ] || continue
+        chain_by_task["$task"]="$node_addr|$dtype|$secure|$sni|$path|$ws_host|$cert|$key|$ca|$node_name|$node_count"
+        chain_by_raw["$raw"]="$task"
+    done < "$parsed"
+    while IFS='|' read -r kind raw task addr_raw htype hchain ltype node_name node_addr node_count path ws_host cert key ca secure sni dtype || [ -n "$kind" ]; do
+        [ "$kind" = "service" ] || continue
+        [ -n "$task" ] || { echo "❌ 服务 [$raw]：任务名为空，跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); continue; }
+        service_tasks["$task"]=1
+        if ! valid_name "$task"; then
+            echo "❌ 任务 [$task]：名称只能用字母、数字、_、-，跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); continue
+        fi
+        if [ -n "${seen_task[$task]:-}" ]; then
+            echo "❌ 任务 [$task]：配置中出现重复任务名，只保留第一次，跳过本次。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); continue
+        fi
+        # 推断类型
+        svc_type=""
+        case "$raw" in
+            tcp-*) svc_type=tcp;;
+            udp-*) svc_type=udp;;
+            relay-server-*) svc_type=relay_server;;
+            relay-client-*) svc_type=relay_client;;
+        esac
+        if [ -z "$svc_type" ]; then
+            if [ "$htype" = "relay" ]; then svc_type=relay_server
+            elif [ -n "$hchain" ]; then svc_type=relay_client
+            elif [ "$htype" = "tcp" ] && [ "$ltype" = "tcp" ] && [ -n "$node_addr" ]; then svc_type=tcp
+            elif [ "$htype" = "udp" ] && [ "$ltype" = "udp" ] && [ -n "$node_addr" ]; then svc_type=udp
+            else
+                echo "❌ 任务 [$task]：无法从 handler/listener/chain 推断类型，跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); continue
+            fi
+            echo "⚠️ 任务 [$task]：服务名 [$raw] 没有 tcp-/udp-/relay-server-/relay-client- 前缀，已按 handler/listener 推断为 $svc_type，重新生成后将规范为 ${svc_type}-${task}。" >> "$issues"; IMPORT_WARNINGS=$((IMPORT_WARNINGS+1))
+        fi
+        # 入口端口：取最后一个冒号后的部分；":18080"、"18080"、"0.0.0.0:18080" 都取 18080
+        local listen_port="${addr_raw##*:}"
+        listen_port="${listen_port//[[:space:]]/}"
+        if ! valid_port "$listen_port"; then
+            echo "❌ 任务 [$task]：入口地址 [$addr_raw] 无效，跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); continue
+        fi
+        if [ "$addr_raw" != ":$listen_port" ]; then
+            echo "⚠️ 任务 [$task]：入口地址 [$addr_raw] 不规范，将规范为 :$listen_port。" >> "$issues"; IMPORT_WARNINGS=$((IMPORT_WARNINGS+1))
+        fi
+        if [ -n "${seen_port[$listen_port]:-}" ]; then
+            echo "❌ 任务 [$task]：入口端口 $listen_port 与任务 [${seen_port[$listen_port]}] 冲突，跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); continue
+        fi
+        seen_task["$task"]=1; seen_port["$listen_port"]="$task"
+        case "$svc_type" in
+            tcp|udp)
+                if [ "${node_count:-0}" -eq 0 ] || [ -z "$node_addr" ]; then
+                    echo "❌ 任务 [$task]：没有转发节点，无法确定目标地址，跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); unset "seen_task[$task]"; unset "seen_port[$listen_port]"; continue
+                fi
+                if [ "${node_count:-0}" -gt 1 ]; then
+                    echo "⚠️ 任务 [$task]：有 $node_count 个转发节点，本脚本只支持 1 个，只导入第一个，其余将在重新生成时丢弃。" >> "$issues"; IMPORT_WARNINGS=$((IMPORT_WARNINGS+1))
+                fi
+                local target_out=""
+                target_out="$(parse_target_addr "$node_addr")" || {
+                    echo "❌ 任务 [$task]：节点地址 [$node_addr] 无效，跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); unset "seen_task[$task]"; unset "seen_port[$listen_port]"; continue
+                }
+                parsed_host="${target_out%%|*}"; parsed_port="${target_out##*|}"
+                db_row "$task" "$svc_type" "$listen_port" "$parsed_host" "$parsed_port" >> "$out"
+                IMPORT_VALID=$((IMPORT_VALID+1))
+                ;;
+            relay_server)
+                if ! valid_transport "$ltype"; then
+                    echo "❌ 任务 [$task]：Relay 服务端 listener 类型 [$ltype] 无效（只允许 tls/ws/wss），跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); unset "seen_task[$task]"; unset "seen_port[$listen_port]"; continue
+                fi
+                if [ "$ltype" = "ws" ] || [ "$ltype" = "wss" ]; then
+                    if [ -z "$path" ]; then path="/ws"; echo "⚠️ 任务 [$task]：WS/WSS 缺少 path，已补默认值 /ws。" >> "$issues"; IMPORT_WARNINGS=$((IMPORT_WARNINGS+1)); fi
+                    if [[ "$path" != /* ]]; then path="/$path"; echo "⚠️ 任务 [$task]：WS path 将规范为 $path。" >> "$issues"; IMPORT_WARNINGS=$((IMPORT_WARNINGS+1)); fi
+                else
+                    path=""; ws_host=""
+                fi
+                if ! valid_db_value "$path" || ! valid_db_value "$ws_host" || ! valid_db_value "$cert" || ! valid_db_value "$key" || ! valid_db_value "$ca"; then
+                    echo "❌ 任务 [$task]：证书/WS 字段含 | 或换行符，跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); unset "seen_task[$task]"; unset "seen_port[$listen_port]"; continue
+                fi
+                db_row "$task" relay_server "$listen_port" "" "$listen_port" "$ltype" false "" "$path" "$ws_host" "$cert" "$key" "$ca" >> "$out"
+                IMPORT_VALID=$((IMPORT_VALID+1))
+                ;;
+            relay_client)
+                local chain_info="${chain_by_task[$task]:-}"
+                if [ -z "$chain_info" ] && [ -n "$hchain" ]; then
+                    local ct="${chain_by_raw[$hchain]:-}"
+                    [ -n "$ct" ] && chain_info="${chain_by_task[$ct]:-}"
+                fi
+                if [ -z "$chain_info" ]; then
+                    echo "❌ 任务 [$task]：Relay 客户端找不到对应的 chain（handler.chain=${hchain:-空}），无法确定远端地址，跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); unset "seen_task[$task]"; unset "seen_port[$listen_port]"; continue
+                fi
+                local c_addr="${chain_info%%|*}"; local rest="${chain_info#*|}"
+                local c_dtype="${rest%%|*}"; rest="${rest#*|}"
+                local c_secure="${rest%%|*}"; rest="${rest#*|}"
+                local c_sni="${rest%%|*}"; rest="${rest#*|}"
+                local c_path="${rest%%|*}"; rest="${rest#*|}"
+                local c_wshost="${rest%%|*}"; rest="${rest#*|}"
+                local c_cert="${rest%%|*}"; rest="${rest#*|}"
+                local c_key="${rest%%|*}"; rest="${rest#*|}"
+                local c_ca="${rest%%|*}"; rest="${rest#*|}"
+                local c_node_name="${rest%%|*}"; rest="${rest#*|}"
+                local c_node_count="${rest%%|*}"
+                if ! valid_transport "$c_dtype"; then
+                    echo "❌ 任务 [$task]：chain 的 dialer 类型 [$c_dtype] 无效（只允许 tls/ws/wss），跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); unset "seen_task[$task]"; unset "seen_port[$listen_port]"; continue
+                fi
+                if [ "${c_node_count:-0}" -eq 0 ] || [ -z "$c_addr" ]; then
+                    echo "❌ 任务 [$task]：chain 中没有节点地址，跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); unset "seen_task[$task]"; unset "seen_port[$listen_port]"; continue
+                fi
+                local target_out=""
+                target_out="$(parse_target_addr "$c_addr")" || {
+                    echo "❌ 任务 [$task]：chain 节点地址 [$c_addr] 无效，跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); unset "seen_task[$task]"; unset "seen_port[$listen_port]"; continue
+                }
+                parsed_host="${target_out%%|*}"; parsed_port="${target_out##*|}"
+                # V2.8：最终目标取自 relay 客户端服务自己的 forwarder 节点（node_addr/node_count）。
+                local f_host="" f_port="" f_out=""
+                if [ "${node_count:-0}" -ge 1 ] && [ -n "$node_addr" ]; then
+                    if f_out="$(parse_target_addr "$node_addr")"; then
+                        f_host="${f_out%%|*}"; f_port="${f_out##*|}"
+                        if [ "${node_count:-0}" -gt 1 ]; then
+                            echo "⚠️ 任务 [$task]：forwarder 有 $node_count 个节点，只导入第一个。" >> "$issues"; IMPORT_WARNINGS=$((IMPORT_WARNINGS+1))
+                        fi
+                    else
+                        echo "⚠️ 任务 [$task]：最终目标地址 [$node_addr] 无效，已置空，导入后请用菜单 5 补充。" >> "$issues"; IMPORT_WARNINGS=$((IMPORT_WARNINGS+1))
+                    fi
+                else
+                    echo "⚠️ 任务 [$task]：Relay 客户端配置里没有最终目标（forwarder），导入后请用菜单 5 补充，否则转发不可用。" >> "$issues"; IMPORT_WARNINGS=$((IMPORT_WARNINGS+1))
+                fi
+                [ "$c_secure" = "true" ] || c_secure="false"
+                if [ "$c_dtype" = "ws" ] || [ "$c_dtype" = "wss" ]; then
+                    if [ -z "$c_path" ]; then c_path="/ws"; echo "⚠️ 任务 [$task]：chain 缺少 WS path，已补默认值 /ws。" >> "$issues"; IMPORT_WARNINGS=$((IMPORT_WARNINGS+1)); fi
+                    if [[ "$c_path" != /* ]]; then c_path="/$c_path"; echo "⚠️ 任务 [$task]：chain 的 WS path 将规范为 $c_path。" >> "$issues"; IMPORT_WARNINGS=$((IMPORT_WARNINGS+1)); fi
+                fi
+                if ! valid_db_value "$f_host" || ! valid_db_value "$parsed_host" || ! valid_db_value "$c_sni" || ! valid_db_value "$c_path" || ! valid_db_value "$c_wshost" || ! valid_db_value "$c_cert" || ! valid_db_value "$c_key" || ! valid_db_value "$c_ca"; then
+                    echo "❌ 任务 [$task]：chain 字段含 | 或换行符，跳过。" >> "$issues"; IMPORT_INVALID=$((IMPORT_INVALID+1)); unset "seen_task[$task]"; unset "seen_port[$listen_port]"; continue
+                fi
+                db_row "$task" relay_client "$listen_port" "$parsed_host" "$parsed_port" "$c_dtype" "$c_secure" "$c_sni" "$c_path" "$c_wshost" "$c_cert" "$c_key" "$c_ca" "$f_host" "$f_port" >> "$out"
+                IMPORT_VALID=$((IMPORT_VALID+1))
+                ;;
+        esac
+    done < "$parsed"
+    # 孤儿 chain：没有对应服务的 chain，重新生成时会被丢弃，只警告
+    while IFS='|' read -r kind raw task addr_raw htype hchain ltype node_name node_addr node_count path ws_host cert key ca secure sni dtype || [ -n "$kind" ]; do
+        [ "$kind" = "chain" ] || continue
+        if [ -z "${service_tasks[$task]:-}" ]; then
+            echo "⚠️ 孤儿 chain [$raw]：没有对应的 Relay 客户端服务，重新生成时将被丢弃。" >> "$issues"; IMPORT_WARNINGS=$((IMPORT_WARNINGS+1))
+        fi
+    done < "$parsed"
+    return 0
+}
+
+scan_validate_import() {
+    init_dirs
+    local db_count=0 config_exists=0
+    [ -f "$CONFIG_FILE" ] && config_exists=1
+    if [ -s "$DB_FILE" ]; then
+        db_count="$(awk -F'|' 'NF>0 && $1!="" {c++} END{print c+0}' "$DB_FILE")"
+    fi
+
+    echo "========== 扫描校验并导入配置 =========="
+    echo "配置文件：$CONFIG_FILE $([ "$config_exists" -eq 1 ] && echo "（存在）" || echo "（不存在）")"
+    echo "任务数据库：$DB_FILE（$db_count 条任务）"
     echo
-    echo "共找到 $count 个匹配节点。"
+
+    # 情况 1：两者都空
+    if [ "$config_exists" -eq 0 ] && [ "$db_count" -eq 0 ]; then
+        echo "📭 配置文件和任务数据库都为空，没有可导入的内容。"
+        if confirm "现在新建任务？"; then
+            create_task
+        else
+            echo "已取消，可稍后用菜单 4 新建任务。"
+        fi
+        return 0
+    fi
+
+    # 情况 3：只有 .registry.db，没有 config.yaml —— 不做任何操作
+    if [ "$config_exists" -eq 0 ] && [ "$db_count" -gt 0 ]; then
+        echo "⚠️ 只有任务数据库、没有配置文件，按规则不执行任何操作。"
+        echo "   数据库中有 $db_count 条任务，但没有 config.yaml 可作校验基准，"
+        echo "   直接从数据库生成配置可能与实际运行状态不一致。"
+        echo "   请先清空任务数据库再新建任务："
+        echo "   1) 确认这些任务确实不需要后，以 root 执行：rm -f $DB_FILE"
+        echo "   2) 再用菜单 4 新建任务（会重新生成 config.yaml）。"
+        echo "   如需保留这些任务，请先手动恢复一份 config.yaml 再回来扫描。"
+        list_tasks || true
+        return 0
+    fi
+
+    # 以下 config.yaml 存在（情况 2：DB 空；情况 4：DB 非空）
+    local workdir parsed_file import_file issues_file
+    workdir="$(mktemp -d /tmp/gost-scan.XXXXXX)" || return 1
+    parsed_file="$workdir/parsed.tsv"
+    import_file="$workdir/import.db"
+    issues_file="$workdir/issues.txt"
+
+    # 先做 GOST 原生校验：通不过说明 YAML 本身有问题，自动调整也不安全，直接停
+    if [ -x "$BINARY_PATH" ]; then
+        echo "🔍 正在用 GOST 原生解析器校验 config.yaml..."
+        if ! validate_config_file "$CONFIG_FILE"; then
+            echo "❌ config.yaml 未通过 GOST 原生解析，无法安全导入，已停止，未做任何修改。"
+            "$BINARY_PATH" -C "$CONFIG_FILE" -O yaml 2>&1 || true
+            rm -rf "$workdir"
+            return 1
+        fi
+        echo "✅ config.yaml 通过 GOST 原生解析。"
+    else
+        echo "⚠️ GOST 未安装，跳过原生校验，仅按文本解析；导入后仍会用 GOST 校验新配置。"
+    fi
+
+    parse_config_yaml "$CONFIG_FILE" "$parsed_file"
+    local parsed_services=0
+    parsed_services="$(awk -F'|' '$1=="service" {c++} END{print c+0}' "$parsed_file")"
+    # 兜底：如果直接解析到 0 个服务，但 GOST 原生校验已通过，说明文件
+    # 结构超出了文本解析器的范围（例如流式写法、4 格以上缩进等），
+    # 再用 GOST 自己的 -O yaml 规范化输出解析一次。规范化输出是
+    # GOST 吐出的标准结构，解析器一定能读；如果它也解析不到，仍按
+    # 0 服务处理，不会编造任务。
+    if [ "$parsed_services" -eq 0 ] && [ -x "$BINARY_PATH" ]; then
+        echo "⚠️ 直接解析到 0 个服务，尝试用 GOST 规范化输出（-O yaml）再解析一次..."
+        if "$BINARY_PATH" -C "$CONFIG_FILE" -O yaml > "$workdir/canonical.yaml" 2>/dev/null && [ -s "$workdir/canonical.yaml" ]; then
+            parse_config_yaml "$workdir/canonical.yaml" "$parsed_file"
+            parsed_services="$(awk -F'|' '$1=="service" {c++} END{print c+0}' "$parsed_file")"
+            if [ "$parsed_services" -gt 0 ]; then
+                echo "✅ 用 GOST 规范化输出解析到 $parsed_services 个服务，将按此导入（原文件结构不规范，导入后将按脚本规范格式重新生成）。"
+            fi
+        fi
+    fi
+    if [ "$parsed_services" -eq 0 ]; then
+        echo "📭 config.yaml 中没有可解析的服务，没有可导入的内容，未做任何修改。"
+        rm -rf "$workdir"
+        if [ "$db_count" -eq 0 ]; then
+            if confirm "现在新建任务？"; then create_task; fi
+        fi
+        return 0
+    fi
+
+    build_import_tsv "$parsed_file" "$import_file" "$issues_file"
+    local valid="$IMPORT_VALID" invalid="$IMPORT_INVALID" warnings="$IMPORT_WARNINGS"
+
+    echo
+    echo "========== 扫描结果 =========="
+    echo "配置中解析到服务：$parsed_services 个"
+    echo "可导入：$valid 个；跳过（不可修复）：$invalid 个；警告（可自动规范）：$warnings 个"
+    if [ -s "$issues_file" ]; then
+        echo "---- 问题清单 ----"
+        cat "$issues_file"
+        echo "------------------"
+    else
+        echo "✅ 未发现不规范项。"
+    fi
+    if [ "$db_count" -gt 0 ]; then
+        echo "⚠️ 注意：导入将覆盖任务数据库，现有 $db_count 条任务内容不留存。"
+        echo "   现有任务："
+        list_tasks || true
+    fi
+    echo "   导入后将按本脚本的规范格式重新生成 config.yaml；"
+    echo "   配置中多余的字段、多余节点、孤儿 chain 等将被丢弃。"
+    if [ "$valid" -eq 0 ]; then
+        echo "❌ 没有可导入的任务，未做任何修改。"
+        rm -rf "$workdir"
+        return 1
+    fi
+
+    if ! confirm "确认按上述结果调整配置并导入任务数据库？"; then
+        echo "已取消，未做任何修改。"
+        rm -rf "$workdir"
+        return 0
+    fi
+
+    # 确认后才备份，再操作
+    local bak_cfg="" bak_db=""
+    bak_cfg="$(backup_file "$CONFIG_FILE")" || { echo "❌ 备份配置文件失败，已停止。"; rm -rf "$workdir"; return 1; }
+    if [ "$db_count" -gt 0 ]; then
+        bak_db="$(backup_file "$DB_FILE")" || { echo "❌ 备份任务数据库失败，已停止。"; rm -rf "$workdir"; return 1; }
+    fi
+    echo "💾 已备份："
+    [ -n "$bak_cfg" ] && echo "   配置：$bak_cfg"
+    [ -n "$bak_db" ] && echo "   数据库：$bak_db"
+
+    snapshot_db || { echo "❌ 快照任务数据库失败，已停止。"; rm -rf "$workdir"; return 1; }
+    cp -a "$import_file" "$DB_FILE"
+    chmod 600 "$DB_FILE"
+
+    if ! apply_yaml; then
+        echo "❌ 导入后校验/启动失败，已按 apply_yaml 的回滚恢复旧配置和旧数据库。"
+        echo "   手动备份仍在：$bak_cfg${bak_db:+，$bak_db}"
+        rm -rf "$workdir"
+        return 1
+    fi
+    rm -rf "$workdir"
+
+    # 事后自动校验
+    echo
+    echo "========== 导入后校验 =========="
+    local after_count=0
+    if [ -s "$DB_FILE" ]; then
+        after_count="$(awk -F'|' 'NF>0 && $1!="" {c++} END{print c+0}' "$DB_FILE")"
+    fi
+    if [ "$after_count" -ne "$valid" ]; then
+        echo "❌ 导入后数据库条数 ($after_count) 与预期 ($valid) 不一致，请检查备份并手动恢复。"
+        return 1
+    fi
+    if ! validate_config_file "$CONFIG_FILE"; then
+        echo "❌ 导入后 config.yaml 未通过 GOST 原生解析，请用备份手动恢复。"
+        return 1
+    fi
+    if systemctl is-active --quiet gost.service 2>/dev/null; then
+        echo "✅ 导入后校验通过：数据库 $after_count 条，配置通过 GOST 解析，GOST 🟢 Running"
+    else
+        echo "✅ 导入后校验通过：数据库 $after_count 条，配置通过 GOST 解析，GOST 服务未运行（请用菜单 7 重启查看日志）"
+    fi
+    list_tasks || true
+    return 0
 }
 
 show_status() {
-    echo "========== GOST V2.4 =========="
+    echo "========== GOST V2.8 =========="
     echo "版本：$(installed_version 2>/dev/null || echo 未安装)"
     if systemctl is-active --quiet gost.service 2>/dev/null; then
         echo "服务：🟢 Running"
@@ -927,8 +1762,7 @@ show_config() { [ -f "$CONFIG_FILE" ] && cat "$CONFIG_FILE" || echo "❌ 配置�
 show_logs() { journalctl -u gost.service -n 80 --no-pager; }
 
 uninstall_gost() {
-    read -r -p "彻底删除 GOST、配置和任务？(y/n): " x
-    [ "$x" = y ] || return 0
+    confirm "彻底删除 GOST、配置和任务？" || return 0
     systemctl stop gost.service 2>/dev/null || true
     systemctl disable gost.service 2>/dev/null || true
     rm -f "$SYSTEMD_FILE" "$BINARY_PATH"
@@ -941,7 +1775,7 @@ menu() {
     while true; do
         echo
         echo "================================================"
-        echo "        GOST V3 管理脚本 V2.4"
+        echo "        GOST V3 管理脚本 V2.8"
         echo "================================================"
         echo "1. 安装 / 重装 GOST"
         echo "2. 检测并升级 GOST"
@@ -954,10 +1788,11 @@ menu() {
         echo "9. 查看 YAML"
         echo "10. 查找配置节点"
         echo "11. 查看日志"
+        echo "12. 扫描校验并导入配置"
         echo "0. 退出"
         echo "================================================"
         local x
-        read -r -p "请选择: " x
+        read -r -p "请选择: " x || { echo; exit 0; }
         case "$x" in
             1) install_gost;;
             2) update_gost;;
@@ -970,6 +1805,7 @@ menu() {
             9) show_config;;
             10) search_nodes;;
             11) show_logs;;
+            12) scan_validate_import;;
             0) exit 0;;
             *) echo "❌ 无效选择。";;
         esac
@@ -980,6 +1816,8 @@ main() {
     need_root
     ensure_tools || exit 1
     init_dirs
+    acquire_lock || exit 1
+    trap release_lock EXIT
     menu
 }
 main "$@"
