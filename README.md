@@ -60,3 +60,8 @@ wget -O /root/mgost.sh "https://raw.githubusercontent.com/xneem/hub/refs/heads/m
 ```
 wget -O /root/amgost.sh "https://raw.githubusercontent.com/xneem/hub/refs/heads/main/amgost.sh" && chmod +x /root/amgost.sh && /root/amgost.sh
 ```
+
+### qga-guard.sh
+```
+wget -O /root/qga-guard.sh "https://raw.githubusercontent.com/xneem/hub/refs/heads/main/qga-guard.sh" && chmod +x /root/qga-guard.sh && /root/qga-guard.sh
+```
